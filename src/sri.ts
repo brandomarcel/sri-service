@@ -399,8 +399,10 @@ export function validateSignedInvoiceXml(xml: string, expectedEnvironment?: 'tes
   const isCreditNote = rootName === 'notaCredito';
   const isDebitNote = rootName === 'notaDebito';
   const isRemissionGuide = rootName === 'guiaRemision';
-  if (!root || (!isInvoice && !isCreditNote && !isDebitNote && !isRemissionGuide)) {
-    throw new SriXmlValidationError('El XML firmado no contiene una factura, nota de crédito, nota de débito ni guía de remisión válida.');
+  const isWithholding = rootName === 'comprobanteRetencion';
+  const isPurchaseSettlement = rootName === 'liquidacionCompra';
+  if (!root || (!isInvoice && !isCreditNote && !isDebitNote && !isRemissionGuide && !isWithholding && !isPurchaseSettlement)) {
+    throw new SriXmlValidationError('El XML firmado no contiene una factura, nota de crédito, nota de débito, guía de remisión, comprobante de retención ni liquidación de compra válida.');
   }
   if (!firstElement(document, 'Signature')) throw new SriXmlValidationError('El XML no contiene una firma digital.');
 
@@ -416,7 +418,11 @@ export function validateSignedInvoiceXml(xml: string, expectedEnvironment?: 'tes
       ? 'infoNotaCredito'
       : isDebitNote
         ? 'infoNotaDebito'
-        : 'infoGuiaRemision';
+        : isWithholding
+          ? 'infoCompRetencion'
+          : isPurchaseSettlement
+            ? 'infoLiquidacionCompra'
+            : 'infoGuiaRemision';
   const documentInfo = firstElement(document, documentInfoName);
   const requiredDocumentFields = isInvoice
     ? ['fechaEmision', 'dirEstablecimiento', 'obligadoContabilidad', 'tipoIdentificacionComprador', 'razonSocialComprador', 'identificacionComprador', 'totalSinImpuestos', 'totalDescuento', 'propina', 'importeTotal', 'moneda']
@@ -424,7 +430,11 @@ export function validateSignedInvoiceXml(xml: string, expectedEnvironment?: 'tes
       ? ['fechaEmision', 'dirEstablecimiento', 'tipoIdentificacionComprador', 'razonSocialComprador', 'identificacionComprador', 'codDocModificado', 'numDocModificado', 'fechaEmisionDocSustento', 'totalSinImpuestos', 'valorModificacion', 'moneda', 'motivo']
       : isDebitNote
         ? ['fechaEmision', 'tipoIdentificacionComprador', 'razonSocialComprador', 'identificacionComprador', 'codDocModificado', 'numDocModificado', 'fechaEmisionDocSustento', 'totalSinImpuestos', 'valorTotal']
-        : ['dirPartida', 'razonSocialTransportista', 'tipoIdentificacionTransportista', 'rucTransportista', 'fechaIniTransporte', 'fechaFinTransporte', 'placa'];
+        : isWithholding
+          ? ['fechaEmision', 'tipoIdentificacionSujetoRetenido', 'parteRel', 'razonSocialSujetoRetenido', 'identificacionSujetoRetenido', 'periodoFiscal']
+          : isPurchaseSettlement
+            ? ['fechaEmision', 'tipoIdentificacionProveedor', 'razonSocialProveedor', 'identificacionProveedor', 'totalSinImpuestos', 'totalDescuento', 'importeTotal']
+            : ['dirPartida', 'razonSocialTransportista', 'tipoIdentificacionTransportista', 'rucTransportista', 'fechaIniTransporte', 'fechaFinTransporte', 'placa'];
   if (!documentInfo || requiredDocumentFields.some((field) => !childText(documentInfo, field))) {
     throw new SriXmlValidationError(
       isInvoice
@@ -433,7 +443,11 @@ export function validateSignedInvoiceXml(xml: string, expectedEnvironment?: 'tes
           ? 'La información de nota de crédito del XML está incompleta.'
           : isDebitNote
             ? 'La información de nota de débito del XML está incompleta.'
-            : 'La información de guía de remisión del XML está incompleta.'
+            : isWithholding
+              ? 'La información del comprobante de retención del XML está incompleta.'
+              : isPurchaseSettlement
+                ? 'La información de la liquidación de compra del XML está incompleta.'
+                : 'La información de guía de remisión del XML está incompleta.'
     );
   }
 
@@ -451,9 +465,9 @@ export function validateSignedInvoiceXml(xml: string, expectedEnvironment?: 'tes
   if (!['1', '2'].includes(ambiente)) throw new SriXmlValidationError('El ambiente del XML es inválido.');
   if (ruc !== accessKey.slice(10, 23)) throw new SriXmlValidationError('El RUC no coincide con la clave de acceso.');
 
-  const expectedDocumentCode = isInvoice ? '01' : isCreditNote ? '04' : isDebitNote ? '05' : '06';
+  const expectedDocumentCode = isInvoice ? '01' : isCreditNote ? '04' : isDebitNote ? '05' : isWithholding ? '07' : isPurchaseSettlement ? '03' : '06';
   if (childText(infoTributaria, 'codDoc') !== expectedDocumentCode) {
-    const documentLabel = isInvoice ? 'una factura' : isCreditNote ? 'una nota de crédito' : isDebitNote ? 'una nota de débito' : 'una guía de remisión';
+    const documentLabel = isInvoice ? 'una factura' : isCreditNote ? 'una nota de crédito' : isDebitNote ? 'una nota de débito' : isWithholding ? 'un comprobante de retención' : isPurchaseSettlement ? 'una liquidación de compra' : 'una guía de remisión';
     throw new SriXmlValidationError(`El código de documento no corresponde a ${documentLabel}.`);
   }
 
@@ -462,7 +476,54 @@ export function validateSignedInvoiceXml(xml: string, expectedEnvironment?: 'tes
     throw new SriXmlValidationError('El ambiente del XML no coincide con el ambiente configurado.');
   }
 
-  if (isRemissionGuide) {
+  if (isWithholding) {
+    if (!/^(0[1-9]|1[012])\/20\d{2}$/.test(childText(documentInfo, 'periodoFiscal'))) {
+      throw new SriXmlValidationError('El periodo fiscal del comprobante de retención debe tener el formato mm/aaaa.');
+    }
+    const supportDocuments = elementsByName(document, 'docSustento');
+    if (!supportDocuments.length) {
+      throw new SriXmlValidationError('El comprobante de retención debe contener al menos un documento sustento.');
+    }
+    for (const supportDocument of supportDocuments) {
+      const requiredFields = ['codSustento', 'codDocSustento', 'numDocSustento', 'fechaEmisionDocSustento', 'pagoLocExt', 'totalSinImpuestos', 'importeTotal'];
+      if (requiredFields.some((field) => !childText(supportDocument, field))) {
+        throw new SriXmlValidationError('Un documento sustento del comprobante de retención está incompleto.');
+      }
+      const taxes = elementsByName(supportDocument, 'impuestoDocSustento');
+      if (!taxes.length || taxes.some((tax) => ['codImpuestoDocSustento', 'codigoPorcentaje', 'baseImponible', 'tarifa', 'valorImpuesto'].some((field) => !childText(tax, field)))) {
+        throw new SriXmlValidationError('Los impuestos del documento sustento de la retención están incompletos.');
+      }
+      const withholdings = elementsByName(supportDocument, 'retencion');
+      if (!withholdings.length || withholdings.some((line) => ['codigo', 'codigoRetencion', 'baseImponible', 'porcentajeRetener', 'valorRetenido'].some((field) => !childText(line, field)))) {
+        throw new SriXmlValidationError('El comprobante de retención debe contener retenciones válidas.');
+      }
+      const payments = elementsByName(supportDocument, 'pago');
+      if (!payments.length || payments.some((payment) => !/^\d{2}$/.test(childText(payment, 'formaPago')) || !childText(payment, 'total'))) {
+        throw new SriXmlValidationError('El documento sustento de la retención debe contener formas de pago válidas.');
+      }
+    }
+  } else if (isPurchaseSettlement) {
+    // En la liquidación de compra codigoPrincipal es opcional (LiquidacionCompra_V1.1.0.xsd).
+    const totals = elementsByName(documentInfo, 'totalImpuesto');
+    if (!totals.length || totals.some((tax) => ['codigo', 'codigoPorcentaje', 'baseImponible', 'valor'].some((field) => !childText(tax, field)))) {
+      throw new SriXmlValidationError('Los totales de impuestos de la liquidación de compra están incompletos.');
+    }
+    const payments = elementsByName(documentInfo, 'pago');
+    if (!payments.length || payments.some((payment) => !/^\d{2}$/.test(childText(payment, 'formaPago')) || !childText(payment, 'total'))) {
+      throw new SriXmlValidationError('La liquidación de compra debe contener formas de pago válidas.');
+    }
+    const details = elementsByName(document, 'detalle');
+    if (!details.length) throw new SriXmlValidationError('La liquidación de compra debe contener al menos un detalle.');
+    for (const detail of details) {
+      if (['descripcion', 'cantidad', 'precioUnitario', 'descuento', 'precioTotalSinImpuesto'].some((field) => !childText(detail, field))) {
+        throw new SriXmlValidationError('Un detalle de la liquidación de compra está incompleto.');
+      }
+      const taxes = elementsByName(detail, 'impuesto');
+      if (!taxes.length || taxes.some((tax) => ['codigo', 'codigoPorcentaje', 'tarifa', 'baseImponible', 'valor'].some((field) => !childText(tax, field)))) {
+        throw new SriXmlValidationError('Un impuesto de la liquidación de compra está incompleto.');
+      }
+    }
+  } else if (isRemissionGuide) {
     const recipients = elementsByName(document, 'destinatario');
     if (!recipients.length || recipients.some((recipient) => {
       const requiredFields = ['identificacionDestinatario', 'razonSocialDestinatario', 'dirDestinatario', 'motivoTraslado'];

@@ -19,7 +19,7 @@ setNodeDependencies({
 // 3) Resto de imports
 import express from 'express';
 import { z } from 'zod';
-import { emitirFactura, emitirFacturaDesdeXML, emitirNotaCredito, emitirNotaDebito, emitirGuiaRemision } from './emit';
+import { emitirFactura, emitirFacturaDesdeXML, emitirNotaCredito, emitirNotaDebito, emitirGuiaRemision, emitirComprobanteRetencion, emitirLiquidacionCompra } from './emit';
 import { autorizacion, parseAutorizacion, maskAccessKey, SriHttpRedirectError } from './sri';
 import { getSriUrls } from './sri-config';
 
@@ -245,6 +245,153 @@ const remissionGuideSchema = z.object({
   infoAdicional: z.any().optional()
 });
 
+// --- Schema para COMPROBANTE DE RETENCIÓN (codDoc 07, versión 2.0.0) ---
+// Estructura de ComprobanteRetencion_V2.0.0.xsd; el generador (withholding.ts) valida formatos finos.
+const sriDate = z.string().regex(/^\d{2}\/\d{2}\/\d{4}$/, 'Fecha con formato dd/mm/aaaa.');
+const withholdingTaxSchema = z.object({
+  codImpuestoDocSustento: z.string().regex(/^[235]$/),
+  codigoPorcentaje: z.string().regex(/^\d{1,4}$/),
+  baseImponible: z.number().nonnegative(),
+  tarifa: z.number().nonnegative(),
+  valorImpuesto: z.number().nonnegative()
+});
+const withholdingLineSchema = z.object({
+  codigo: z.enum(['1', '2', '6']),
+  codigoRetencion: z.string().regex(/^[0-9A-Za-z]{1,5}$/),
+  baseImponible: z.number().nonnegative(),
+  porcentajeRetener: z.number().nonnegative(),
+  valorRetenido: z.number().nonnegative()
+});
+const withholdingSupportDocumentSchema = z.object({
+  codSustento: z.string().regex(/^\d{2}$/),
+  codDocSustento: z.string().regex(/^\d{1,3}$/),
+  numDocSustento: z.string().regex(/^\d{15}$/, 'numDocSustento debe tener 15 dígitos sin guiones.'),
+  fechaEmisionDocSustento: sriDate,
+  fechaRegistroContable: sriDate.optional(),
+  numAutDocSustento: z.string().regex(/^\d{10,49}$/).optional(),
+  pagoLocExt: z.literal('01'),
+  totalSinImpuestos: z.number(),
+  importeTotal: z.number().nonnegative(),
+  impuestosDocSustento: z.array(withholdingTaxSchema).min(1),
+  retenciones: z.array(withholdingLineSchema).min(1),
+  pagos: z.array(z.object({ formaPago: z.string().regex(/^\d{2}$/), total: z.number().nonnegative() })).min(1)
+});
+export const withholdingSchema = z.object({
+  idempotency_key: z.string().min(6).optional(),
+  trace_id: z.string().max(128).optional(),
+  env: z.enum(['test', 'prod']).optional(),
+  numeric_code: z.string().regex(/^\d{8}$/).optional(),
+  version: z.literal('2.0.0').optional().default('2.0.0'),
+  proveedor_ruc: z.string().regex(/^\d{13}$/).optional(),
+  certificate: certificateSchema,
+  infoTributaria: z.object({
+    ambiente: z.enum(['1', '2']),
+    tipoEmision: z.string().regex(/^[12]$/),
+    razonSocial: z.string().min(1),
+    nombreComercial: z.string().optional(),
+    ruc: z.string().regex(/^\d{13}$/),
+    claveAcceso: z.string().regex(/^\d{49}$/).optional(),
+    codDoc: z.literal('07').optional(),
+    estab: z.string().regex(/^\d{3}$/),
+    ptoEmi: z.string().regex(/^\d{3}$/),
+    secuencial: z.string().regex(/^\d{9}$/),
+    dirMatriz: z.string().min(1),
+    contribuyenteRimpe: z.string().optional(),
+    agenteRetencion: z.string().optional()
+  }).passthrough(),
+  infoCompRetencion: z.object({
+    fechaEmision: sriDate,
+    dirEstablecimiento: z.string().optional(),
+    contribuyenteEspecial: z.string().optional(),
+    obligadoContabilidad: z.enum(['SI', 'NO']).optional(),
+    tipoIdentificacionSujetoRetenido: z.string().regex(/^0[4-8]$/),
+    tipoSujetoRetenido: z.string().regex(/^0[12]$/).optional(),
+    parteRel: z.enum(['SI', 'NO']),
+    razonSocialSujetoRetenido: z.string().min(1),
+    identificacionSujetoRetenido: z.string().min(1).max(20),
+    periodoFiscal: z.string().regex(/^\d{2}\/\d{4}$/, 'periodoFiscal con formato mm/aaaa.')
+  }).passthrough(),
+  docsSustento: z.array(withholdingSupportDocumentSchema).min(1),
+  infoAdicional: z.object({
+    campos: z.array(z.object({ nombre: z.string().min(1), valor: z.string() })).max(15)
+  }).optional()
+});
+
+// --- Schema para LIQUIDACIÓN DE COMPRA (codDoc 03, versión 1.1.0) ---
+// Estructura de LiquidacionCompra_V1.1.0.xsd; el generador (purchase-settlement.ts) valida formatos finos.
+const purchaseSettlementTaxCode = z.literal('2');
+export const purchaseSettlementSchema = z.object({
+  idempotency_key: z.string().min(6).optional(),
+  trace_id: z.string().max(128).optional(),
+  env: z.enum(['test', 'prod']).optional(),
+  numeric_code: z.string().regex(/^\d{8}$/).optional(),
+  version: z.literal('1.1.0').optional().default('1.1.0'),
+  proveedor_ruc: z.string().regex(/^\d{13}$/).optional(),
+  certificate: certificateSchema,
+  infoTributaria: z.object({
+    ambiente: z.enum(['1', '2']),
+    tipoEmision: z.string().regex(/^[12]$/),
+    razonSocial: z.string().min(1).max(300),
+    nombreComercial: z.string().max(300).optional(),
+    ruc: z.string().regex(/^\d{13}$/),
+    claveAcceso: z.string().regex(/^\d{49}$/).optional(),
+    codDoc: z.literal('03').optional(),
+    estab: z.string().regex(/^\d{3}$/),
+    ptoEmi: z.string().regex(/^\d{3}$/),
+    secuencial: z.string().regex(/^\d{9}$/),
+    dirMatriz: z.string().min(1).max(300),
+    contribuyenteRimpe: z.string().optional(),
+    agenteRetencion: z.string().optional()
+  }).passthrough(),
+  infoLiquidacionCompra: z.object({
+    fechaEmision: sriDate,
+    dirEstablecimiento: z.string().max(300).optional(),
+    contribuyenteEspecial: z.string().optional(),
+    obligadoContabilidad: z.enum(['SI', 'NO']).optional(),
+    tipoIdentificacionProveedor: z.string().regex(/^0[4-8]$/),
+    razonSocialProveedor: z.string().min(1).max(300),
+    identificacionProveedor: z.string().min(1).max(20),
+    direccionProveedor: z.string().max(300).optional(),
+    totalSinImpuestos: z.number().nonnegative(),
+    totalDescuento: z.number().nonnegative(),
+    totalConImpuestos: z.array(z.object({
+      codigo: purchaseSettlementTaxCode,
+      codigoPorcentaje: z.string().regex(/^\d{1,4}$/),
+      baseImponible: z.number().nonnegative(),
+      tarifa: z.number().nonnegative().optional(),
+      valor: z.number().nonnegative()
+    })).min(1),
+    importeTotal: z.number().nonnegative(),
+    moneda: z.string().min(1).max(15).optional(),
+    pagos: z.array(z.object({
+      formaPago: z.string().regex(/^\d{2}$/),
+      total: z.number().nonnegative(),
+      plazo: z.number().nonnegative().optional(),
+      unidadTiempo: z.string().min(1).max(10).optional()
+    })).min(1)
+  }).passthrough(),
+  detalles: z.array(z.object({
+    codigoPrincipal: z.string().max(25).optional(),
+    codigoAuxiliar: z.string().max(25).optional(),
+    descripcion: z.string().min(1).max(300),
+    unidadMedida: z.string().max(50).optional(),
+    cantidad: z.number().nonnegative(),
+    precioUnitario: z.number().nonnegative(),
+    descuento: z.number().nonnegative(),
+    precioTotalSinImpuesto: z.number().nonnegative(),
+    impuestos: z.array(z.object({
+      codigo: purchaseSettlementTaxCode,
+      codigoPorcentaje: z.string().regex(/^\d{1,4}$/),
+      tarifa: z.number().nonnegative(),
+      baseImponible: z.number().nonnegative(),
+      valor: z.number().nonnegative()
+    })).min(1)
+  })).min(1),
+  infoAdicional: z.object({
+    campos: z.array(z.object({ nombre: z.string().min(1).max(300), valor: z.string().max(300) })).max(15)
+  }).optional()
+});
+
 // --- Config SRI local (para /status y /config) ---
 function getSriConfig(env: 'test' | 'prod') {
   const config = {
@@ -406,6 +553,46 @@ app.post('/api/v1/remission-guides/emit', async (req, res) => {
       return res.status(400).json({ ok: false, status: 'ERROR', code: 'VALIDATION_ERROR', messages: [e.message] });
     }
     console.error('Error al emitir guía de remisión.');
+    return res.status(500).json({ ok: false, status: 'ERROR', code: 'INTERNAL_ERROR', message: 'Internal Error' });
+  }
+});
+
+// Emitir COMPROBANTE DE RETENCIÓN (codDoc 07, versión 2.0.0)
+app.post('/api/v1/withholdings/emit', async (req, res) => {
+  try {
+    const parsed = withholdingSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, status: 'ERROR', code: 'VALIDATION_ERROR', message: 'Formato de datos inválido', issues: parsed.error.errors });
+    }
+    return res.json(await emitirComprobanteRetencion(parsed.data));
+  } catch (e: any) {
+    if (e?.statusCode === 503) {
+      return res.status(503).json({ ok: false, status: 'ERROR', code: e.code || 'SRI_STATE_UNAVAILABLE', messages: [e.message] });
+    }
+    if (e?.statusCode === 400) {
+      return res.status(400).json({ ok: false, status: 'ERROR', code: 'VALIDATION_ERROR', messages: [e.message] });
+    }
+    console.error('Error al emitir comprobante de retención.');
+    return res.status(500).json({ ok: false, status: 'ERROR', code: 'INTERNAL_ERROR', message: 'Internal Error' });
+  }
+});
+
+// Emitir LIQUIDACIÓN DE COMPRA DE BIENES Y PRESTACIÓN DE SERVICIOS (codDoc 03, versión 1.1.0)
+app.post('/api/v1/purchase-settlements/emit', async (req, res) => {
+  try {
+    const parsed = purchaseSettlementSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, status: 'ERROR', code: 'VALIDATION_ERROR', message: 'Formato de datos inválido', issues: parsed.error.errors });
+    }
+    return res.json(await emitirLiquidacionCompra(parsed.data));
+  } catch (e: any) {
+    if (e?.statusCode === 503) {
+      return res.status(503).json({ ok: false, status: 'ERROR', code: e.code || 'SRI_STATE_UNAVAILABLE', messages: [e.message] });
+    }
+    if (e?.statusCode === 400) {
+      return res.status(400).json({ ok: false, status: 'ERROR', code: 'VALIDATION_ERROR', messages: [e.message] });
+    }
+    console.error('Error al emitir liquidación de compra.');
     return res.status(500).json({ ok: false, status: 'ERROR', code: 'INTERNAL_ERROR', message: 'Internal Error' });
   }
 });

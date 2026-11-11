@@ -19,6 +19,8 @@ import { spawn } from 'child_process';
 import * as os from 'os';
 import * as path from 'path';
 import { getSriUrls } from './sri-config';
+import { generateWithholdingXML, WITHHOLDING_VERSION } from './withholding';
+import { generatePurchaseSettlementXML, PURCHASE_SETTLEMENT_VERSION } from './purchase-settlement';
 
 dotenv.config();
 
@@ -562,6 +564,8 @@ type ElectronicDocumentPayload = {
   infoNotaCredito?: any;
   infoNotaDebito?: any;
   infoGuiaRemision?: any;
+  infoCompRetencion?: any;
+  infoLiquidacionCompra?: any;
   proveedor_ruc?: string;
   infoAdicional?: { campos?: Array<{ nombre: string; valor: string }> };
   [key: string]: any;
@@ -572,6 +576,8 @@ function documentDate(payload: ElectronicDocumentPayload): string {
     || payload.infoNotaCredito?.fechaEmision
     || payload.infoNotaDebito?.fechaEmision
     || payload.infoGuiaRemision?.fechaIniTransporte
+    || payload.infoCompRetencion?.fechaEmision
+    || payload.infoLiquidacionCompra?.fechaEmision
     || '';
 }
 
@@ -1456,6 +1462,38 @@ export async function emitirGuiaRemision(payload: any): Promise<EmitInvoiceOutpu
       infoAdicional: document.infoAdicional
     }, numericCode),
     'la guía de remisión'
+  ));
+}
+
+export async function emitirComprobanteRetencion(payload: any): Promise<EmitInvoiceOutput> {
+  const normalizedPayload = withProviderRuc(payload);
+  validateCertificateRequest(normalizedPayload);
+  return withDistributedLock(normalizedPayload, () => emitirDocumentoGenerado(
+    normalizedPayload,
+    (document, numericCode) => generateWithholdingXML({
+      version: document.version || WITHHOLDING_VERSION,
+      infoTributaria: document.infoTributaria,
+      infoCompRetencion: document.infoCompRetencion,
+      docsSustento: document.docsSustento,
+      infoAdicional: document.infoAdicional
+    }, numericCode),
+    'la retención'
+  ));
+}
+
+export async function emitirLiquidacionCompra(payload: any): Promise<EmitInvoiceOutput> {
+  const normalizedPayload = withProviderRuc(payload);
+  validateCertificateRequest(normalizedPayload);
+  return withDistributedLock(normalizedPayload, () => emitirDocumentoGenerado(
+    normalizedPayload,
+    (document, numericCode) => generatePurchaseSettlementXML({
+      version: document.version || PURCHASE_SETTLEMENT_VERSION,
+      infoTributaria: document.infoTributaria,
+      infoLiquidacionCompra: document.infoLiquidacionCompra,
+      detalles: document.detalles,
+      infoAdicional: document.infoAdicional
+    }, numericCode),
+    'la liquidación de compra'
   ));
 }
 

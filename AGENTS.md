@@ -12,6 +12,8 @@ Los documentos soportados por la API son:
 - Nota de crédito (`codDoc` `04`).
 - Nota de débito (`codDoc` `05`).
 - Guía de remisión (`codDoc` `06`).
+- Comprobante de retención (`codDoc` `07`, versión XML `2.0.0`, Anexo 10 de la ficha técnica offline).
+- Liquidación de compra de bienes y prestación de servicios (`codDoc` `03`, versión XML `1.1.0`, Anexo 17 de la ficha técnica offline).
 
 El consumidor externo previsto incluye Frappe, pero Frappe no forma parte de este repositorio. Sus DocTypes, tablas, jobs y reglas de persistencia son **Pendiente de documentación** aquí.
 
@@ -26,19 +28,24 @@ No existe frontend en este repositorio. Tampoco existe una base de datos SQL, OR
 - `src/sri.ts`: transporte SOAP, validación del XML firmado, recepción, autorización, reintentos y errores del SRI.
 - `src/sri-config.ts`: selección de URLs de pruebas (`test`) o producción (`prod`) y valores por defecto.
 - `src/types.ts`: tipos y contratos de entrada/salida de la API.
+- `src/withholding.ts`: generador propio del XML del comprobante de retención 2.0.0 (`generateWithholdingXML`) y de su clave de acceso; `open-factura-ec` no tiene generador de retenciones. También exporta las utilidades compartidas (texto, escape, montos, render y `buildAccessKey(codDoc, …)`).
+- `src/purchase-settlement.ts`: generador propio del XML de la liquidación de compra 1.1.0 (`generatePurchaseSettlementXML`), con las utilidades de `withholding.ts`.
 - `test/certificate.test.js`: pruebas de certificados, validaciones y compatibilidad de payloads.
 - `test/soap.test.js`: pruebas del transporte SOAP, reintentos, respuestas de recepción/autorización y errores.
+- `test/withholding.test.js`: generación, validación XSD, firma y schema Zod del comprobante de retención.
+- `test/purchase-settlement.test.js`: lo mismo para la liquidación de compra.
+- `test/fixtures/xsd/`: XSD oficiales `ComprobanteRetencion_V2.0.0.xsd`, `LiquidacionCompra_V1.1.0.xsd` y `xmldsig-core-schema.xsd` (fuente y hash en su `README.md`). `test/helpers/validate-xsd.py` valida con `lxml` de Python.
 - `dist/`: salida compilada de TypeScript. Está ignorada por Git; la fuente mantenible es `src/`.
 - `ecosystem.config.js` y `ecosystem_dev.config.js`: configuración de PM2 para los procesos de producción y desarrollo.
 - `invoice.json`: payload de ejemplo; no debe considerarse contrato completo ni fuente de reglas fiscales.
-- Dependencia local `open-factura-ec`: genera XML de facturas, notas y guías, y expone la firma XML. La dependencia está configurada como `file:../open-factura-ec-2025`.
+- Dependencia local `open-factura-ec`: genera XML de facturas, notas y guías, y expone la firma XML (`signXML`, usada también para retenciones). Verificar la ruta real en `package.json` antes de cambiarla.
 
 ### Flujo de datos
 
 1. Express recibe el request.
 2. Zod valida el payload y el certificado.
 3. `emit.ts` obtiene o genera la clave de acceso, verifica idempotencia y adquiere un lock distribuido.
-4. La librería local `open-factura-ec` genera el XML, salvo en el endpoint que recibe XML directamente.
+4. La librería local `open-factura-ec` genera el XML (la retención lo genera `src/withholding.ts` y la liquidación de compra `src/purchase-settlement.ts`), salvo en el endpoint que recibe XML directamente.
 5. El certificado P12/PFX firma el XML.
 6. `sri.ts` valida el documento firmado y llama a `RecepcionComprobantesOffline`.
 7. Si el SRI recibe el comprobante, se consulta `AutorizacionComprobantesOffline` de forma inmediata y mediante polling en segundo plano cuando corresponde.
@@ -52,6 +59,8 @@ Rutas verificadas:
 - `POST /api/v1/credit-notes/emit`
 - `POST /api/v1/debit-notes/emit`
 - `POST /api/v1/remission-guides/emit`
+- `POST /api/v1/withholdings/emit`
+- `POST /api/v1/purchase-settlements/emit`
 - `GET /api/v1/invoices/:accessKey/status`
 - `GET /api/v1/documents/:accessKey/status`
 - `GET /api/v1/config`
@@ -114,7 +123,7 @@ Actualización estado factura
 
 Aunque el generador puede construir la clave durante la generación del XML, conceptualmente la clave se debe determinar una sola vez antes de continuar el proceso.
 
-1. **Generación del comprobante**: el endpoint normaliza el payload y el generador local construye la estructura del documento. Facturas, notas de crédito, notas de débito y guías usan generadores distintos.
+1. **Generación del comprobante**: el endpoint normaliza el payload y el generador local construye la estructura del documento. Facturas, notas de crédito, notas de débito, guías, retenciones y liquidaciones de compra usan generadores distintos.
 2. **Generación de clave de acceso**: la API/librería la genera a partir de los datos fiscales del comprobante y del código numérico. El SRI no la genera. Para idempotencia, el código numérico se deriva de forma determinista cuando el request no lo proporciona.
 3. **Construcción XML**: se construye el XML del tipo de comprobante correspondiente. `sri.ts` valida raíz, `codDoc`, RUC, ambiente, establecimiento, punto de emisión, secuencial y estructura específica antes del envío.
 4. **Firma electrónica**: se usa el certificado P12/PFX proporcionado en el request. El password nunca debe llegar a logs. Los archivos temporales se crean con permisos restrictivos y deben eliminarse.
@@ -129,6 +138,69 @@ URLs por ambiente configuradas por `src/sri-config.ts`:
 
 La ficha técnica exacta del SRI y su versión de julio de 2026 no están almacenadas en este repositorio. **Pendiente de documentación**; no asumir una versión normativa únicamente por el código.
 
+### Comprobante de retención (codDoc 07, versión 2.0.0)
+
+`POST /api/v1/withholdings/emit` usa el mismo flujo genérico que la guía de remisión (`emitirDocumentoGenerado`): idempotencia, lock, firma, recepción, autorización, polling y `GET /api/v1/documents/:accessKey/status` sin cambios. Respuestas y códigos de error iguales a los demás documentos.
+
+Payload (lo envía Frappe; montos como números JSON, fechas `dd/mm/aaaa`):
+
+```text
+{ idempotency_key, env: "test"|"prod", numeric_code (8 dígitos), version: "2.0.0",
+  certificate: {p12_base64, password}, trace_id?, proveedor_ruc?,
+  infoTributaria: {ambiente, tipoEmision, razonSocial, nombreComercial?, ruc, claveAcceso?, codDoc: "07",
+                   estab, ptoEmi, secuencial, dirMatriz, agenteRetencion?, contribuyenteRimpe?},
+  infoCompRetencion: {fechaEmision, dirEstablecimiento?, contribuyenteEspecial?, obligadoContabilidad?,
+                      tipoIdentificacionSujetoRetenido, tipoSujetoRetenido?, parteRel, razonSocialSujetoRetenido,
+                      identificacionSujetoRetenido, periodoFiscal (mm/aaaa)},
+  docsSustento: [{codSustento, codDocSustento, numDocSustento (15 dígitos sin guiones), fechaEmisionDocSustento,
+                  fechaRegistroContable?, numAutDocSustento?, pagoLocExt: "01", totalSinImpuestos, importeTotal,
+                  impuestosDocSustento: [{codImpuestoDocSustento, codigoPorcentaje, baseImponible, tarifa, valorImpuesto}],
+                  retenciones: [{codigo ("1" renta | "2" IVA | "6" ISD), codigoRetencion, baseImponible, porcentajeRetener, valorRetenido}],
+                  pagos: [{formaPago, total}]}],
+  infoAdicional?: {campos: [{nombre, valor}]} (máximo 15) }
+```
+
+Reglas del generador (`src/withholding.ts`):
+
+- Orden y opcionalidad según `ComprobanteRetencion_V2.0.0.xsd`; los opcionales ausentes no se escriben. `maquinaFiscal`, `dividendos`, `compraCajBanano`, reembolsos y los campos de pago al exterior no están en el contrato: solo `pagoLocExt` `01` (con `02` se rechaza).
+- La clave de acceso se calcula como en los demás comprobantes (fecha, `07`, RUC, ambiente, serie, secuencial, `numeric_code`, tipo de emisión, módulo 11). Frappe envía `numeric_code` = dígitos 40–47 de su clave; si además envía `infoTributaria.claveAcceso` y no coincide con la calculada, se responde `400 VALIDATION_ERROR` sin firmar ni enviar.
+- Montos con 2 decimales. `porcentajeRetener` y `tarifa` (XSD: `totalDigits 3`, `fractionDigits 2`) se escriben sin ceros finales (`1.75`, `30`, `100`), como en la ficha; un valor con más de 3 dígitos (p. ej. `12.75`) se rechaza.
+- Texto escapado para XML; saltos de línea y caracteres de control se reemplazan o quitan (el XSD exige `[^\n]*`).
+- `codigoRetencion` lo calcula Frappe. Tabla 20 de la ficha técnica offline 2.32 para IVA (`codigo` 2): 10% → `9`, 20% → `10`, 30% → `1`, 50% → `11`, 70% → `2`, 100% → `3`, retención en cero 0% → `7`, no procede retención 0% → `8`.
+
+### Liquidación de compra (codDoc 03, versión 1.1.0)
+
+`POST /api/v1/purchase-settlements/emit` usa el mismo flujo genérico (`emitirDocumentoGenerado`): idempotencia, lock, firma, recepción, autorización, polling y `GET /api/v1/documents/:accessKey/status` sin cambios. Respuestas y códigos de error iguales a los demás documentos.
+
+Payload (lo envía Frappe; montos y cantidades como números JSON, fechas `dd/mm/aaaa`):
+
+```text
+{ idempotency_key, env: "test"|"prod", numeric_code (8 dígitos), version: "1.1.0",
+  certificate: {p12_base64, password}, trace_id?, proveedor_ruc?,
+  infoTributaria: {ambiente, tipoEmision, razonSocial, nombreComercial?, ruc, claveAcceso?, codDoc: "03",
+                   estab, ptoEmi, secuencial, dirMatriz, agenteRetencion?, contribuyenteRimpe?},
+  infoLiquidacionCompra: {fechaEmision, dirEstablecimiento?, contribuyenteEspecial?, obligadoContabilidad?,
+                          tipoIdentificacionProveedor (04 a 08), razonSocialProveedor, identificacionProveedor (máx. 20),
+                          direccionProveedor?, totalSinImpuestos, totalDescuento,
+                          totalConImpuestos: [{codigo: "2", codigoPorcentaje, baseImponible, tarifa?, valor}],
+                          importeTotal, moneda? ("DOLAR" por defecto),
+                          pagos: [{formaPago, total, plazo?, unidadTiempo?}] (al menos uno)},
+  detalles: [{codigoPrincipal?, codigoAuxiliar?, descripcion, unidadMedida?, cantidad, precioUnitario, descuento,
+              precioTotalSinImpuesto, impuestos: [{codigo: "2", codigoPorcentaje, tarifa, baseImponible, valor}]}] (al menos uno),
+  infoAdicional?: {campos: [{nombre, valor}]} (máximo 15) }
+```
+
+Reglas del generador (`src/purchase-settlement.ts`):
+
+- Orden y opcionalidad según `LiquidacionCompra_V1.1.0.xsd`; los opcionales ausentes no se escriben. Reembolsos (`codDocReembolso`, totales y `reembolsos`), `tipoNegociable`, `maquinaFiscal`, `descuentoAdicional`, `precioSinSubsidio` y `detallesAdicionales` no están en el contrato.
+- Orden distinto en los dos bloques de impuestos: `totalImpuesto` = `codigo, codigoPorcentaje, baseImponible, tarifa?, valor`; `impuesto` del detalle = `codigo, codigoPorcentaje, tarifa, baseImponible, valor` (ahí `tarifa` es obligatoria).
+- El XSD solo admite IVA (`codigo` `2`) en ambos bloques; otro código se rechaza.
+- `moneda` se escribe siempre (la ficha la marca obligatoria; el XSD la deja opcional), `DOLAR` si no llega. `pagos` se exige con al menos un pago por la misma razón.
+- Clave de acceso como en los demás comprobantes con `03` en la posición del tipo; si llega `infoTributaria.claveAcceso` distinta de la calculada con `numeric_code`, `400 VALIDATION_ERROR` sin firmar ni enviar.
+- Montos con 2 decimales. `cantidad` y `precioUnitario` (XSD: `totalDigits 18`, `fractionDigits 6`) se redondean a 6 decimales y se escriben con al menos 2 (`4.00`, `25.625`, `2.123456`). `tarifa` (XSD: `totalDigits 4`, `fractionDigits 2`) y `plazo` se escriben sin ceros finales (`15`, `0`, `30`).
+- Texto escapado y sin saltos de línea; longitudes máximas del XSD validadas (300 textos generales, 25 códigos, 50 unidad de medida, 20 identificación del proveedor, 15 moneda, 10 unidad de tiempo).
+- `contribuyenteRimpe` se copia tal cual, como en la retención. El XSD oficial solo acepta `CONTRIBUYENTE RÉGIMEN RIMPE`; la leyenda «NEGOCIO POPULAR» no valida contra él.
+
 ## 6. Reglas críticas SRI
 
 - La clave de acceso es generada por la aplicación/librería, no por el SRI.
@@ -140,7 +212,7 @@ La ficha técnica exacta del SRI y su versión de julio de 2026 no están almace
 - El código numérico debe ser estable para una misma operación y tener el formato requerido por el generador.
 - No cambiar el ambiente (`test`/`prod`) entre recepción y autorización.
 - Mantener el `accessKey` original al consultar estado; no calcular otra clave a partir de una respuesta parcial.
-- Los tipos actualmente validados son `01`, `04`, `05` y `06`. Si se agrega otro documento, actualizar generador, validación, rutas, estados, logs y pruebas en conjunto.
+- Los tipos actualmente validados son `01`, `03`, `04`, `05`, `06` y `07`. Si se agrega otro documento, actualizar generador, validación, rutas, estados, logs y pruebas en conjunto.
 - Una redirección HTTP del SRI no se debe seguir automáticamente. El transporte la convierte en estado pendiente/procesable para evitar duplicar el comprobante.
 
 ## 7. Manejo de errores SRI
@@ -263,7 +335,7 @@ Las últimas variables opcionales pueden no estar presentes en todos los `.env`;
 
 - Mantener TypeScript estricto y tipos explícitos en contratos públicos.
 - Usar `camelCase` para variables y funciones, `PascalCase` para tipos/clases y nombres de rutas coherentes con los endpoints existentes.
-- Mantener los nombres fiscales y códigos SRI exactos: `01`, `04`, `05`, `06`, `RECIBIDA`, `DEVUELTA`, `AUTORIZADO`, `NO AUTORIZADO`, `PROCESSING` y `PENDIENTE`.
+- Mantener los nombres fiscales y códigos SRI exactos: `01`, `03`, `04`, `05`, `06`, `07`, `RECIBIDA`, `DEVUELTA`, `AUTORIZADO`, `NO AUTORIZADO`, `PROCESSING` y `PENDIENTE`.
 - Usar `async/await` y errores tipados; no ocultar excepciones de transporte o SOAP.
 - Validar entradas con Zod antes de llegar a generación o firma.
 - Mantener separados generación, firma, transporte, polling y persistencia; no mezclar llamadas HTTP con reglas de payload sin necesidad.
@@ -293,7 +365,7 @@ Para cambios de emisión, comprobar específicamente:
 - No duplicación después de una respuesta incierta del SRI.
 - Compatibilidad de recepción y autorización con el mismo `accessKey`.
 - Persistencia del estado en Redis y comportamiento cuando Redis no está disponible.
-- Compatibilidad de factura, nota de crédito, nota de débito y guía de remisión.
+- Compatibilidad de factura, nota de crédito, nota de débito, guía de remisión, comprobante de retención y liquidación de compra.
 
 ## 14. Pruebas
 
@@ -306,6 +378,11 @@ Pruebas automatizadas disponibles:
 - Redirección HTTP no seguida automáticamente.
 - Respuestas `RECIBIDA`, `DEVUELTA`, `AUTORIZADO`, fault SOAP y polling de autorización.
 - Ausencia de secretos en errores/logs cubiertos por las pruebas existentes.
+- Comprobante de retención 2.0.0: XML generado y XML firmado validados contra el XSD oficial con `lxml`
+  (`/home/frappe/frappe-bench/env/bin/python` o `SRI_XSD_PYTHON`; si no existe, esas pruebas se omiten y lo dicen),
+  `validateSignedInvoiceXml` con raíz `comprobanteRetencion`, clave de acceso, rechazo del schema Zod y 400 del endpoint.
+- Liquidación de compra 1.1.0: lo mismo contra `LiquidacionCompra_V1.1.0.xsd` (raíz `liquidacionCompra`, `codDoc` `03`),
+  con controles negativos de orden (`moneda`/`importeTotal` y `tarifa`/`baseImponible` del detalle).
 
 Comandos:
 

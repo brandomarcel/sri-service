@@ -87,3 +87,174 @@ export interface IdempotencyRecord {
   timestamp: number;
   ttl?: number;
 }
+
+// ======================= COMPROBANTE DE RETENCIÓN (codDoc 07, versión 2.0.0) =======================
+// Estructura del Anexo 10 de la ficha técnica offline del SRI (ComprobanteRetencion_V2.0.0.xsd).
+// Fechas dd/mm/aaaa, periodoFiscal mm/aaaa y valores monetarios como números JSON.
+
+export interface WithholdingInfoTributaria {
+  ambiente: string;
+  tipoEmision: string;
+  razonSocial: string;
+  nombreComercial?: string;
+  ruc: string;
+  /** Clave calculada por Frappe; si llega, debe coincidir con la que calcula el servicio. */
+  claveAcceso?: string;
+  codDoc?: '07';
+  estab: string;
+  ptoEmi: string;
+  secuencial: string;
+  dirMatriz: string;
+  agenteRetencion?: string;
+  contribuyenteRimpe?: string;
+}
+
+export interface WithholdingInfoCompRetencion {
+  fechaEmision: string;
+  dirEstablecimiento?: string;
+  contribuyenteEspecial?: string;
+  obligadoContabilidad?: 'SI' | 'NO';
+  tipoIdentificacionSujetoRetenido: string;
+  tipoSujetoRetenido?: string;
+  parteRel: 'SI' | 'NO';
+  razonSocialSujetoRetenido: string;
+  identificacionSujetoRetenido: string;
+  periodoFiscal: string;
+}
+
+export interface WithholdingTaxOfSupportDocument {
+  codImpuestoDocSustento: string;
+  codigoPorcentaje: string;
+  baseImponible: number;
+  tarifa: number;
+  valorImpuesto: number;
+}
+
+export interface WithholdingLine {
+  /** 1 renta, 2 IVA, 6 ISD (tabla 19). */
+  codigo: string;
+  /** Código de la tabla 20 (lo calcula Frappe). */
+  codigoRetencion: string;
+  baseImponible: number;
+  porcentajeRetener: number;
+  valorRetenido: number;
+}
+
+export interface WithholdingPayment {
+  formaPago: string;
+  total: number;
+}
+
+export interface WithholdingSupportDocument {
+  codSustento: string;
+  codDocSustento: string;
+  /** 15 dígitos (estab + ptoEmi + secuencial), sin guiones. */
+  numDocSustento: string;
+  fechaEmisionDocSustento: string;
+  fechaRegistroContable?: string;
+  numAutDocSustento?: string;
+  pagoLocExt: '01' | '02';
+  totalSinImpuestos: number;
+  importeTotal: number;
+  impuestosDocSustento: WithholdingTaxOfSupportDocument[];
+  retenciones: WithholdingLine[];
+  pagos: WithholdingPayment[];
+}
+
+export interface WithholdingDocument {
+  version?: '2.0.0';
+  infoTributaria: WithholdingInfoTributaria;
+  infoCompRetencion: WithholdingInfoCompRetencion;
+  docsSustento: WithholdingSupportDocument[];
+  infoAdicional?: { campos: Array<{ nombre: string; valor: string }> };
+}
+
+export interface EmitWithholdingInput extends WithholdingDocument {
+  idempotency_key?: string;
+  env?: 'test' | 'prod';
+  numeric_code?: string;
+  trace_id?: string;
+  proveedor_ruc?: string;
+  certificate: ({ p12_base64: string } | { p12_path: string }) & { password: string };
+}
+
+// ============ LIQUIDACIÓN DE COMPRA DE BIENES Y PRESTACIÓN DE SERVICIOS (codDoc 03, versión 1.1.0) ============
+// Estructura del Anexo 17 de la ficha técnica offline del SRI (LiquidacionCompra_V1.1.0.xsd).
+// Fechas dd/mm/aaaa y valores como números JSON. Sin reembolsos, maquinaFiscal ni tipoNegociable.
+
+export interface PurchaseSettlementInfoTributaria extends Omit<WithholdingInfoTributaria, 'codDoc'> {
+  codDoc?: '03';
+}
+
+export interface PurchaseSettlementTotalTax {
+  /** Solo IVA (2): el XSD restringe codigo a "2". */
+  codigo: string;
+  codigoPorcentaje: string;
+  baseImponible: number;
+  tarifa?: number;
+  valor: number;
+}
+
+export interface PurchaseSettlementPayment {
+  formaPago: string;
+  total: number;
+  plazo?: number;
+  unidadTiempo?: string;
+}
+
+export interface PurchaseSettlementInfo {
+  fechaEmision: string;
+  dirEstablecimiento?: string;
+  contribuyenteEspecial?: string;
+  obligadoContabilidad?: 'SI' | 'NO';
+  /** Tabla 6: 04 RUC, 05 cédula, 06 pasaporte, 07 consumidor final, 08 identificación del exterior. */
+  tipoIdentificacionProveedor: string;
+  razonSocialProveedor: string;
+  identificacionProveedor: string;
+  direccionProveedor?: string;
+  totalSinImpuestos: number;
+  totalDescuento: number;
+  totalConImpuestos: PurchaseSettlementTotalTax[];
+  importeTotal: number;
+  moneda?: string;
+  pagos: PurchaseSettlementPayment[];
+}
+
+export interface PurchaseSettlementLineTax {
+  codigo: string;
+  codigoPorcentaje: string;
+  tarifa: number;
+  baseImponible: number;
+  valor: number;
+}
+
+export interface PurchaseSettlementLine {
+  codigoPrincipal?: string;
+  codigoAuxiliar?: string;
+  descripcion: string;
+  unidadMedida?: string;
+  /** Hasta 6 decimales. */
+  cantidad: number;
+  /** Hasta 6 decimales. */
+  precioUnitario: number;
+  descuento: number;
+  precioTotalSinImpuesto: number;
+  impuestos: PurchaseSettlementLineTax[];
+}
+
+export interface PurchaseSettlementDocument {
+  version?: '1.1.0';
+  infoTributaria: PurchaseSettlementInfoTributaria;
+  infoLiquidacionCompra: PurchaseSettlementInfo;
+  detalles: PurchaseSettlementLine[];
+  infoAdicional?: { campos: Array<{ nombre: string; valor: string }> };
+}
+
+export interface EmitPurchaseSettlementInput extends PurchaseSettlementDocument {
+  idempotency_key?: string;
+  env?: 'test' | 'prod';
+  numeric_code?: string;
+  trace_id?: string;
+  proveedor_ruc?: string;
+  certificate: ({ p12_base64: string } | { p12_path: string }) & { password: string };
+}
