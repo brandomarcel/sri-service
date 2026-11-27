@@ -22,6 +22,8 @@ export interface EmitInvoiceInput {
   idempotency_key: string;
   env: 'test'|'prod';
   numeric_code?: string;
+  /** Solo facturas: reenvía la misma clave de acceso si la recepción previa no se confirmó. No altera idempotencia ni hash. */
+  resend_same_key?: boolean;
   company: {
     id?: string;
     ruc: string;

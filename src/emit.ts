@@ -64,6 +64,36 @@ function receptionProcessingMessage(label: string, receptionStatus: ReceptionSta
     ? `${label} fue recibida. La autorización se está consultando en segundo plano.`
     : `${label} pudo haber llegado al SRI; la recepción no fue confirmada y la autorización se está consultando.`;
 }
+
+/**
+ * Código de una respuesta PROCESSING. `SRI_RECEIVED` solo cuando el SRI
+ * confirmó la recepción; si la recepción quedó incierta (corte, timeout) se
+ * usa `SRI_RECEPTION_UNCONFIRMED`. Ambos son pendientes: solo se consulta,
+ * nunca se reenvía con otra clave.
+ */
+function processingCode(receptionStatus: ReceptionStatus): 'SRI_RECEIVED' | 'SRI_RECEPTION_UNCONFIRMED' {
+  return receptionStatus === 'RECIBIDA' ? 'SRI_RECEIVED' : 'SRI_RECEPTION_UNCONFIRMED';
+}
+type ResendOptions = { resend?: boolean };
+
+/** Reenviar la misma clave solo si la respuesta guardada es PROCESSING y el SRI no confirmó la recepción. */
+function isResendEligible(cached: CachedResponse): boolean {
+  return cached.status === 'PROCESSING' && cached.reception_confirmed !== true && cached.reception_status !== 'RECIBIDA';
+}
+
+function logResend(environment: string, cached: CachedResponse, action: 'resend' | 'skipped'): void {
+  console.info(
+    `[SRI RESEND] misma clave environment=${environment} accessKey=${cached.accessKey ? maskAccessKey(cached.accessKey) : 'none'} ` +
+    `previousStatus=${cached.status} previousCode=${cached.code || 'none'} action=${action}`
+  );
+}
+
+const RESEND_SKIPPED_MESSAGE = 'No se reenvió: el comprobante ya tiene un estado del SRI.';
+
+function resendSkippedResponse(cached: CachedResponse): CachedResponse {
+  return { ...normalizeCachedResponse(cached), messages: [...(cached.messages || []), RESEND_SKIPPED_MESSAGE] };
+}
+
 const cacheCleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [k,v] of memoryStore.entries()) if (now - v.timestamp > 24*60*60*1000) memoryStore.delete(k);
@@ -77,6 +107,7 @@ function stableStringify(obj: any): string {
 function payloadHash(payload: any): string {
   const c = { ...payload }; delete c.idempotency_key;
   delete c.trace_id;
+  delete c.resend_same_key;
   return createHash('sha256').update(stableStringify(c)).digest('hex');
 }
 
@@ -213,15 +244,24 @@ async function releaseDistributedLock(lock: DistributedLockToken): Promise<void>
 
 async function withDistributedLock(
   payload: any,
-  operation: () => Promise<EmitInvoiceOutput>
+  operation: () => Promise<EmitInvoiceOutput>,
+  options: ResendOptions = {}
 ): Promise<EmitInvoiceOutput> {
   const normalizedPayload = withProviderRuc(payload);
   const key = documentIdempotencyKey(normalizedPayload);
   const requestHash = payloadHash(normalizedPayload);
   const cached = await getCachedResponse(key);
   if (cached) {
-    if (cached.payload_hash === requestHash) return normalizeCachedResponse(cached);
-    throw new CertificateInputError('La idempotency_key ya está asociada a otro comprobante.');
+    if (cached.payload_hash !== requestHash) {
+      throw new CertificateInputError('La idempotency_key ya está asociada a otro comprobante.');
+    }
+    if (!options.resend) return normalizeCachedResponse(cached);
+    const environment = normalizedPayload.env || 'test';
+    if (!isResendEligible(cached)) {
+      logResend(environment, cached, 'skipped');
+      return resendSkippedResponse(cached);
+    }
+    logResend(environment, cached, 'resend');
   }
 
   const lock = await acquireDistributedLock(key, requestHash);
@@ -634,8 +674,11 @@ function validateCertificateRequest(payload: any): void {
   }
 }
 
-export async function emitirFactura(payload: any): Promise<EmitInvoiceOutput> {
-  payload = withProviderRuc(payload);
+export async function emitirFactura(rawPayload: any): Promise<EmitInvoiceOutput> {
+  // resend_same_key no forma parte de la identidad del comprobante: no entra a la clave de idempotencia ni al hash.
+  const { resend_same_key: resendFlag, ...cleanPayload } = rawPayload || {};
+  const resend = resendFlag === true;
+  const payload = withProviderRuc(cleanPayload);
   validateCertificateRequest(payload);
   const idempotencyKey = invoiceIdempotencyKey(payload);
   const requestHash = payloadHash(payload);
@@ -647,7 +690,7 @@ export async function emitirFactura(payload: any): Promise<EmitInvoiceOutput> {
     return inFlight.promise;
   }
 
-  const operation = withDistributedLock(payload, () => emitirFacturaInternal(payload));
+  const operation = withDistributedLock(payload, () => emitirFacturaInternal(payload, { resend }), { resend });
   invoicesInFlight.set(idempotencyKey, { payloadHash: requestHash, promise: operation });
   try {
     return await operation;
@@ -700,7 +743,7 @@ function queueAuthorizationPolling(params: {
         const out: CachedResponse = {
           ok: true,
           status: 'PROCESSING',
-          code: 'SRI_RECEIVED',
+          code: processingCode(params.receptionStatus),
           accessKey: params.accessKey,
           ...stateFields(params.receptionStatus, 'PENDIENTE'),
           trace_id: params.context?.traceId,
@@ -755,7 +798,7 @@ function queueAuthorizationPolling(params: {
         ? {
             ok: true,
             status: 'PROCESSING',
-            code: error instanceof SriHttpRedirectError ? 'SRI_AUTHORIZATION_PENDING' : 'SRI_RECEIVED',
+            code: error instanceof SriHttpRedirectError ? 'SRI_AUTHORIZATION_PENDING' : processingCode(params.receptionStatus),
             accessKey: params.accessKey,
             ...stateFields(params.receptionStatus, 'PENDIENTE'),
             trace_id: params.context?.traceId,
@@ -786,7 +829,7 @@ function queueAuthorizationPolling(params: {
   return job;
 }
 
-async function emitirFacturaInternal(payload: any): Promise<EmitInvoiceOutput> {
+async function emitirFacturaInternal(payload: any, options: ResendOptions = {}): Promise<EmitInvoiceOutput> {
   payload = withProviderRuc(payload);
   const idempotencyKey = documentIdempotencyKey(payload);
   const reqHash = payloadHash(payload);
@@ -800,12 +843,17 @@ async function emitirFacturaInternal(payload: any): Promise<EmitInvoiceOutput> {
 
   const cached = await getCachedResponse(idempotencyKey);
   if (cached) {
-    if (cached.payload_hash === reqHash) {
-      logPipeline('info', 'idempotency.cache_hit', context, { status: cached.status, code: cached.code });
-      return { ...normalizeCachedResponse(cached), trace_id: cached.trace_id || context.traceId };
+    if (cached.payload_hash !== reqHash) {
+      logPipeline('warn', 'idempotency.conflict', context, { status: 'ERROR', code: 'VALIDATION_ERROR' });
+      throw new CertificateInputError('La idempotency_key ya está asociada a otro comprobante.');
     }
-    logPipeline('warn', 'idempotency.conflict', context, { status: 'ERROR', code: 'VALIDATION_ERROR' });
-    throw new CertificateInputError('La idempotency_key ya está asociada a otro comprobante.');
+    if (options.resend && isResendEligible(cached)) {
+      logPipeline('info', 'idempotency.resend_same_key', context, { status: cached.status, code: cached.code });
+    } else {
+      logPipeline('info', 'idempotency.cache_hit', context, { status: cached.status, code: cached.code });
+      const base = options.resend ? resendSkippedResponse(cached) : normalizeCachedResponse(cached);
+      return { ...base, trace_id: cached.trace_id || context.traceId };
+    }
   }
 
   const { version = DEFAULT_VERSION, infoTributaria, infoFactura, detalles, infoAdicional, certificate } = payload;
@@ -834,6 +882,9 @@ const numericCode =
       xmlBytes: Buffer.byteLength(xml, 'utf8'),
       numericCodeSource: payload.numeric_code ? 'request' : 'derived'
     });
+    if (options.resend && String(infoTributaria?.claveAcceso ?? '') !== generatedAccessKey) {
+      throw new CertificateInputError('El reenvío exige la misma clave de acceso.');
+    }
     stage = 'signing';
     const signingStartedAt = Date.now();
     logPipeline('info', 'signature.started', context);
@@ -883,7 +934,7 @@ const numericCode =
     const processing: CachedResponse = {
       ok: true,
       status: 'PROCESSING',
-      code: 'SRI_RECEIVED',
+      code: processingCode(receptionStatus),
       accessKey,
       ...stateFields(receptionStatus, 'PENDIENTE'),
       trace_id: context.traceId,
@@ -933,7 +984,7 @@ const numericCode =
       ? {
           ok: true,
           status: 'PROCESSING',
-          code: 'SRI_RECEIVED',
+          code: processingCode(receptionStatus),
           accessKey,
           ...stateFields(
             receptionStatus === 'RECIBIDA'
@@ -1179,7 +1230,7 @@ async function emitirNotaCreditoInternal(payload: any): Promise<EmitInvoiceOutpu
       return {
         ok: true,
         status: 'PROCESSING',
-        code: 'SRI_RECEIVED',
+        code: processingCode(receptionStatus),
         accessKey,
         ...stateFields(receptionStatus, 'PENDIENTE'),
         trace_id: context.traceId,
@@ -1364,7 +1415,7 @@ async function emitirDocumentoGenerado(
     const processing: CachedResponse = {
       ok: true,
       status: 'PROCESSING',
-      code: 'SRI_RECEIVED',
+      code: processingCode(receptionStatus),
       accessKey,
       ...stateFields(receptionStatus, 'PENDIENTE'),
       trace_id: context.traceId,

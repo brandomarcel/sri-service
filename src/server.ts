@@ -47,6 +47,7 @@ export const invoiceSchema = z.object({
   env: z.enum(['test','prod']).optional(),
   numeric_code: z.string().regex(/^\d{8}$/).optional(),
   proveedor_ruc: z.string().regex(/^\d{13}$/).optional(),
+  resend_same_key: z.boolean().optional(),
   version: z.string().optional().default('2.1.0'),
   certificate: certificateSchema,
 

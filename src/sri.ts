@@ -38,6 +38,8 @@ export type SriErrorCode =
   | 'SRI_XML_INVALID'
   | 'SRI_REJECTED'
   | 'SRI_RECEIVED'
+  | 'SRI_RECEPTION_UNCONFIRMED'
+  | 'SRI_AUTHORIZATION_PENDING'
   | 'SRI_AUTHORIZED';
 
 export class SriTransportError extends Error {

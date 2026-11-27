@@ -226,6 +226,30 @@ Estados observados en el código:
 - **`PROCESSING`**: estado de la API mientras el comprobante está recibido, la autorización sigue pendiente o existe una condición transitoria que requiere consulta posterior.
 - **`PENDIENTE`**: la consulta de autorización no encontró todavía una autorización. En el parser actual se usa, entre otros casos, cuando no existe el nodo `autorizacion`.
 
+Código (`code`) de una respuesta `PROCESSING` (desde 2026-11-27, `processingCode()` en `src/emit.ts`):
+
+- **`SRI_RECEIVED`**: solo cuando el SRI confirmó la recepción (`reception_status=RECIBIDA`, `reception_confirmed=true`).
+- **`SRI_RECEPTION_UNCONFIRMED`**: la recepción quedó incierta (corte de conexión, timeout u otro error transitorio al
+  enviar) y el comprobante pudo o no llegar al SRI (`reception_status=UNKNOWN` o `NOT_SENT`, `reception_confirmed=false`).
+  Antes salía como `SRI_RECEIVED`, lo que confundía al leer los logs.
+- **`SRI_AUTHORIZATION_PENDING`**: la consulta de autorización recibió una redirección temporal del SRI.
+
+Los tres son pendientes: solo se consulta la misma clave, nunca se reenvía con otra. Lite los trata así
+(`UNCONFIRMED_PENDING_CODES` en `facturada_lite/api/electronic_invoice.py`); no decidir por `code` si la recepción se
+confirmó, sino por `reception_status`/`reception_confirmed`.
+
+Reenvío con la misma clave (`resend_same_key`, solo facturas, `POST /api/v1/invoices/emit`, desde 2026-11-27): campo
+booleano opcional que no entra a la clave de idempotencia ni al `payload_hash`. Con `true` y una respuesta en caché del
+mismo hash: si es `PROCESSING` y la recepción no está confirmada (`reception_confirmed !== true`) se ignora la caché, se
+repite generar/firmar/recepción/autorización y se sobrescribe la caché; en cualquier otro estado (AUTHORIZED, ERROR,
+NOT_AUTHORIZED, DEVUELTA, o PROCESSING con recepción confirmada) se devuelve la caché sin tocar el SRI, con el mensaje
+«No se reenvió: el comprobante ya tiene un estado del SRI.». Sin caché, la marca no cambia nada. Tras generar el XML, la
+clave generada debe ser igual a `infoTributaria.claveAcceso` del payload; si falta o difiere se lanza
+`CertificateInputError('El reenvío exige la misma clave de acceso.')` antes de cualquier llamada al SRI. Si el SRI
+responde DEVUELTA 43/70 al reenviar, se trata como siempre: `PROCESSING`/`SRI_RECEPTION_UNCONFIRMED` con
+`reception_status=UNKNOWN` (solo consultar). Log: `[SRI RESEND] misma clave environment=… accessKey=<enmascarada>
+previousStatus=… previousCode=… action=resend|skipped`. Pruebas en `test/resend-same-key.test.js`.
+
 `numeroComprobantes: 0` junto con `autorizaciones: null` no demuestra por sí solo que el comprobante haya fallado. Puede significar:
 
 - La autorización todavía no está disponible.
