@@ -238,6 +238,13 @@ Los tres son pendientes: solo se consulta la misma clave, nunca se reenvía con 
 (`UNCONFIRMED_PENDING_CODES` en `facturada_lite/api/electronic_invoice.py`); no decidir por `code` si la recepción se
 confirmó, sino por `reception_status`/`reception_confirmed`.
 
+SOAP Fault «component is shutting down» (JBAS014559 / WFLYEJB0421, `isSriUnavailableFault`): el SRI se está
+reiniciando y no procesó el comprobante. `recepcionConVerificacion` reintenta la misma clave hasta 3 veces con espera
+(`SRI_UNAVAILABLE_RETRY_MS`). Ningún otro SOAP Fault se reintenta. Un `resend_same_key` acepta la caché `PROCESSING`
+sin recepción confirmada o `ERROR` con código de transporte/SOAP Fault (`RESENDABLE_ERROR_CODES`); si no reenvía,
+la respuesta lleva `resend_skipped: true`. La consulta de estado `PROCESSING` trae `sri_lookup` (`NOT_FOUND` cuando
+`numeroComprobantes=0`), informativo y separado de `code`.
+
 Reenvío con la misma clave (`resend_same_key`, solo facturas, `POST /api/v1/invoices/emit`, desde 2026-11-27): campo
 booleano opcional que no entra a la clave de idempotencia ni al `payload_hash`. Con `true` y una respuesta en caché del
 mismo hash: si es `PROCESSING` y la recepción no está confirmada (`reception_confirmed !== true`) se ignora la caché, se
