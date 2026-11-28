@@ -11,6 +11,7 @@ const { test, before, after, afterEach } = require('node:test');
 process.env.REDIS_URL = 'redis://127.0.0.1:1';
 // .env fija NODE_ENV=production, que exige Redis para el bloqueo de idempotencia.
 process.env.NODE_ENV = 'test';
+process.env.SRI_UNAVAILABLE_RETRY_MS = '0';
 
 // Polyfills que server.ts registra para la firma XAdES.
 require('../dist/server');
@@ -58,7 +59,7 @@ function mockSri(handlers) {
           return;
         }
         const response = new EventEmitter();
-        response.statusCode = 200;
+        response.statusCode = result.status || 200;
         response.headers = {};
         callback(response);
         response.emit('data', Buffer.from(result.body, 'utf8'));
@@ -172,6 +173,7 @@ test('(c) resend_same_key con factura AUTHORIZED en caché: no se llama al SRI y
   assert.equal(result.status, 'AUTHORIZED');
   assert.equal(calls.recepcion + calls.autorizacion, 0);
   assert.ok(result.messages.includes(SKIP_MESSAGE));
+  assert.equal(result.resend_skipped, true);
   // No se mutó la caché: sin la marca no aparece el aviso.
   const again = await emitirFactura(invoicePayload(K_AUTHORIZED, CODE_C));
   assert.ok(!(again.messages || []).includes(SKIP_MESSAGE));
@@ -219,4 +221,24 @@ test('(e) reenvío donde la recepción responde DEVUELTA 43: queda pendiente de 
   assert.equal(result.reception_status, 'UNKNOWN');
   assert.equal(result.reception_confirmed, false);
   await sleep(14000);
+});
+
+const SHUTDOWN_FAULT = soap('<soap:Fault><faultcode>soap:Server</faultcode><faultstring>JBAS014559: Invocation cannot proceed as component is shutting down</faultstring></soap:Fault>');
+const K_SOAP_FAULT = 'resend-soap-fault-0006';
+const CODE_F = '44444444';
+
+test('(f) SRI apagándose: se reintenta 3 veces, queda ERROR SRI_SOAP_FAULT y el reenvío con la misma clave sí sale', async () => {
+  const seed = mockSri({ recepcion: () => ({ status: 500, body: SHUTDOWN_FAULT }), autorizacion: () => ({ body: AUTH_PENDING }) });
+  const failed = await emitirFactura(invoicePayload(K_SOAP_FAULT, CODE_F));
+  assert.equal(failed.status, 'ERROR');
+  assert.equal(failed.code, 'SRI_SOAP_FAULT');
+  assert.equal(seed.recepcion, 3, 'tres intentos de recepción ante JBAS014559');
+
+  const calls = mockSri({ recepcion: () => ({ body: RECEPTION_RECEIVED }), autorizacion: () => ({ body: AUTH_OK }) });
+  const result = await emitirFactura({ ...invoicePayload(K_SOAP_FAULT, CODE_F), resend_same_key: true });
+  assert.ok(calls.recepcion >= 1, 'el reenvío debe llamar a recepción');
+  assert.equal(result.status, 'AUTHORIZED');
+  assert.equal(result.accessKey, failed.accessKey);
+  assert.ok(!(result.messages || []).includes(SKIP_MESSAGE));
+  assert.notEqual(result.resend_skipped, true);
 });

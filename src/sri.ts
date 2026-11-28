@@ -653,6 +653,23 @@ export function isRetryableSriError(error: unknown): boolean {
     ['SRI_TIMEOUT', 'SRI_CONNECTION_RESET', 'SRI_CONNECTION_REFUSED', 'SRI_PIPE', 'SRI_HTTP_502', 'SRI_HTTP_503', 'SRI_HTTP_504'].includes(error.code);
 }
 
+/**
+ * SOAP Fault del servidor JBoss/WildFly del SRI cuando se está reiniciando
+ * ("Invocation cannot proceed as component is shutting down"). El SRI lo
+ * responde antes de procesar el comprobante, así que reenviar la misma clave
+ * es seguro. Cualquier otro SOAP Fault se sigue devolviendo sin reintentar.
+ */
+export function isSriUnavailableFault(error: unknown): boolean {
+  return error instanceof SriSoapFaultError &&
+    /JBAS014559|WFLYEJB0421|component is shutting down/i.test(error.message);
+}
+
+function unavailableRetryDelayMs(attempt: number): number {
+  const configured = Number(process.env.SRI_UNAVAILABLE_RETRY_MS ?? 10000);
+  const base = Number.isFinite(configured) ? Math.min(Math.max(configured, 0), 20000) : 10000;
+  return base * attempt;
+}
+
 export async function recepcion(wsdlUrl: string, xmlSigned: string, options: SoapRequestOptions = {}) {
   const accessKey = /<\s*claveAcceso\s*>\s*(\d{49})\s*<\s*\/\s*claveAcceso\s*>/i.exec(xmlSigned)?.[1];
   validateSignedInvoiceXml(xmlSigned, environmentFromWsdl(wsdlUrl));
@@ -697,6 +714,18 @@ export async function recepcionConVerificacion(
       return await recepcion(recepcionWsdlUrl, xmlSigned, { ...options, maxAttempts: 1 });
     } catch (error) {
       lastError = error;
+      if (isSriUnavailableFault(error) && attempt < maxAttempts) {
+        const waitMs = unavailableRetryDelayMs(attempt);
+        console.warn(
+          '[SRI RECEPCION] SRI fuera de servicio temporalmente; se reintenta la misma clave ' +
+          'accessKey=' + maskAccessKey(accessKey) + ' failedAttempt=' + attempt +
+          ' waitMs=' + waitMs +
+          ' traceId=' + (options.traceId || 'none') +
+          ' documentType=' + (options.documentType || 'unknown')
+        );
+        await wait(waitMs);
+        continue;
+      }
       if (!isRetryableSriError(error) || !accessKey) throw error;
 
       try {
@@ -861,6 +890,8 @@ export function getReceptionStatus(resp: any): SriReceptionStatus {
 // sri.ts
 export type AutResult = {
   estado: 'AUTORIZADO' | 'NO AUTORIZADO' | 'PENDIENTE' | 'DESCONOCIDO';
+  /** El SRI respondió numeroComprobantes=0: no tiene ningún registro de la clave. */
+  notFound?: boolean;
   autorizado: boolean;
   number: string;
   date: string;
@@ -875,8 +906,10 @@ export function parseAutorizacion(resp: any): AutResult {
 
   // <-- caso típico de "pendiente / no encontrado aún"
   if (!autRoot) {
+    const notFound = String(raiz?.numeroComprobantes ?? '').trim() === '0';
     return {
       estado: 'PENDIENTE',
+      notFound,
       autorizado: false,
       number: '',
       date: '',

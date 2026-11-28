@@ -76,9 +76,27 @@ function processingCode(receptionStatus: ReceptionStatus): 'SRI_RECEIVED' | 'SRI
 }
 type ResendOptions = { resend?: boolean };
 
-/** Reenviar la misma clave solo si la respuesta guardada es PROCESSING y el SRI no confirmó la recepción. */
+/**
+ * Errores guardados en los que el SRI nunca confirmó nada: falló el transporte
+ * o el SRI respondió un SOAP Fault (p. ej. JBAS014559 «component is shutting
+ * down»). Reenviar la misma clave es seguro. No incluye XML inválido ni
+ * rechazos: reenviarlos daría el mismo resultado.
+ */
+const RESENDABLE_ERROR_CODES = new Set([
+  'SRI_SOAP_FAULT', 'SRI_TIMEOUT', 'SRI_CONNECTION_RESET', 'SRI_CONNECTION_REFUSED', 'SRI_CONNECTION_ERROR',
+  'SRI_PIPE', 'SRI_TLS_ERROR', 'SRI_HTTP_502', 'SRI_HTTP_503', 'SRI_HTTP_504', 'SRI_HTTP_REDIRECT'
+]);
+
+/**
+ * Reenviar la misma clave solo si el SRI no confirmó la recepción: respuesta
+ * guardada PROCESSING sin recepción, o ERROR de transporte/SOAP Fault.
+ */
 function isResendEligible(cached: CachedResponse): boolean {
-  return cached.status === 'PROCESSING' && cached.reception_confirmed !== true && cached.reception_status !== 'RECIBIDA';
+  if (cached.reception_confirmed === true || cached.reception_status === 'RECIBIDA' || cached.reception_status === 'DEVUELTA') {
+    return false;
+  }
+  if (cached.status === 'PROCESSING') return true;
+  return cached.status === 'ERROR' && RESENDABLE_ERROR_CODES.has(String(cached.code || ''));
 }
 
 function logResend(environment: string, cached: CachedResponse, action: 'resend' | 'skipped'): void {
@@ -91,7 +109,8 @@ function logResend(environment: string, cached: CachedResponse, action: 'resend'
 const RESEND_SKIPPED_MESSAGE = 'No se reenvió: el comprobante ya tiene un estado del SRI.';
 
 function resendSkippedResponse(cached: CachedResponse): CachedResponse {
-  return { ...normalizeCachedResponse(cached), messages: [...(cached.messages || []), RESEND_SKIPPED_MESSAGE] };
+  // `resend_skipped` permite al cliente no contar este intento como un reenvío real.
+  return { ...normalizeCachedResponse(cached), resend_skipped: true, messages: [...(cached.messages || []), RESEND_SKIPPED_MESSAGE] };
 }
 
 const cacheCleanupTimer = setInterval(() => {

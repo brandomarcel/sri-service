@@ -75,6 +75,8 @@ export interface EmitInvoiceOutput {
   authorization_status?: AuthorizationStatus;
   /** true únicamente cuando la respuesta de recepción del SRI confirmó RECIBIDA. */
   reception_confirmed?: boolean;
+  /** true cuando se pidió reenviar la misma clave y no se envió al SRI. */
+  resend_skipped?: boolean;
   authorization?: { number: string; date: string };
   xml_signed_base64?: string;
   xml_authorized_base64?: string;

@@ -665,6 +665,8 @@ app.get(['/api/v1/invoices/:accessKey/status', '/api/v1/documents/:accessKey/sta
         };
       }
       if (parsed.estado === 'PENDIENTE' || parsed.estado === 'DESCONOCIDO') {
+        // `sri_lookup` es informativo y va aparte de `code`: no cambia el estado
+        // (sigue PROCESSING) ni borra el código de la recepción en el cliente.
         return {
           status: 'PROCESSING' as const,
           accessKey,
@@ -673,7 +675,10 @@ app.get(['/api/v1/invoices/:accessKey/status', '/api/v1/documents/:accessKey/sta
           reception_confirmed: false,
           authorization_status: 'PENDIENTE' as const,
           status_source: 'authorization_query' as const,
-          messages: [parsed.errorMsg || 'El comprobante todavía no tiene autorización (pendiente).'],
+          sri_lookup: parsed.notFound ? 'NOT_FOUND' as const : 'NO_AUTHORIZATION_YET' as const,
+          messages: [parsed.notFound
+            ? 'El SRI no tiene ningún registro de esta clave de acceso.'
+            : (parsed.errorMsg || 'El comprobante todavía no tiene autorización (pendiente).')],
         };
       }
       if (parsed.estado === 'NO AUTORIZADO') {
